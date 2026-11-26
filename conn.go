@@ -244,7 +244,7 @@ func newConn(srv *Server, ic ircConn, options *connOptions) *conn {
 		logger:     options.Logger,
 		outgoingCh: outgoingCh,
 		closedCh:   make(chan struct{}),
-		rateLimit:  true,
+		rateLimit:  false,
 	}
 
 	go func() {
