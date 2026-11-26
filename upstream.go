@@ -195,6 +195,25 @@ func (uu *upstreamUser) updateFrom(update *upstreamUser) {
 	}
 }
 
+// maxLabelLen is the maximum length of a label tag value, as defined by the
+// labeled-response specification.
+const maxLabelLen = 64
+
+// pendingLabelTimeout is how long an upstream label is remembered while
+// waiting for the response. Servers must reply to every labeled command, but
+// may fail to do so in some cases (e.g. during a netsplit). This is generous
+// because the timer starts when the command is queued, and outgoing messages
+// are rate-limited.
+const pendingLabelTimeout = 30 * time.Minute
+
+// pendingLabel describes where to route the response to a labeled command
+// sent upstream.
+type pendingLabel struct {
+	downstreamID    uint64
+	downstreamLabel string // may be empty
+	createdAt       time.Time
+}
+
 type pendingUpstreamCommand struct {
 	downstreamID    uint64
 	downstreamLabel string
@@ -231,6 +250,9 @@ type upstreamConn struct {
 	account     string
 	nextLabelID uint64
 	monitored   xirc.CaseMappingMap[bool]
+
+	// Labeled commands awaiting a response, indexed by upstream label
+	pendingLabels map[string]pendingLabel
 
 	saslClient  sasl.Client
 	saslStarted bool
@@ -379,6 +401,7 @@ func connectToUpstream(ctx context.Context, network *network) (*upstreamConn, er
 		availableMemberships:  stdMemberships,
 		isupport:              make(map[string]*string),
 		pendingCmds:           make(map[string][]pendingUpstreamCommand),
+		pendingLabels:         make(map[string]pendingLabel),
 		monitored:             xirc.NewCaseMappingMap[bool](cm),
 		hasDesiredNick:        true,
 	}
@@ -619,24 +642,43 @@ func (uc *upstreamConn) parseMembershipPrefix(s string) (ms xirc.MembershipSet, 
 	return memberships, s[i:]
 }
 
-func (uc *upstreamConn) parseLabel(label string) (downstreamID uint64, downstreamLabel string, err error) {
+// lookupLabel returns the downstream connection and label a labeled upstream
+// response should be routed to. ok is false if the label is unknown.
+func (uc *upstreamConn) lookupLabel(label string) (downstreamID uint64, downstreamLabel string, ok bool) {
 	if label == "" {
-		return
+		return 0, "", false
 	}
-	parts := strings.SplitN(label, "-", 4)
-	if len(parts) < 4 {
-		err = errors.New("not enough arguments")
-	} else if parts[0] != "sd" {
-		err = fmt.Errorf("expected %v, got %v", "sd", parts[0])
-	} else {
-		downstreamID, err = strconv.ParseUint(parts[1], 10, 64)
+	pl, ok := uc.pendingLabels[label]
+	return pl.downstreamID, pl.downstreamLabel, ok
+}
+
+// releaseLabel forgets about an upstream label. It should be called once the
+// upstream response for the label is complete.
+func (uc *upstreamConn) releaseLabel(label string) {
+	delete(uc.pendingLabels, label)
+}
+
+// expirePendingLabels forgets about upstream labels which have been waiting
+// for a response for too long. Labels still referenced by an open batch are
+// kept, since the response is in progress.
+func (uc *upstreamConn) expirePendingLabels(now time.Time) {
+	var openBatchLabels map[string]bool
+	for l, pl := range uc.pendingLabels {
+		if now.Sub(pl.createdAt) <= pendingLabelTimeout {
+			continue
+		}
+		if openBatchLabels == nil {
+			openBatchLabels = make(map[string]bool)
+			for _, b := range uc.batches {
+				if b.Label != "" {
+					openBatchLabels[b.Label] = true
+				}
+			}
+		}
+		if !openBatchLabels[l] {
+			delete(uc.pendingLabels, l)
+		}
 	}
-	if err != nil {
-		err = fmt.Errorf("unexpected message label: invalid downstream reference for label %q: %v", label, err)
-		return
-	}
-	downstreamLabel = parts[3]
-	return
 }
 
 func (uc *upstreamConn) handleMessage(ctx context.Context, msg *irc.Message) error {
@@ -653,6 +695,7 @@ func (uc *upstreamConn) handleMessage(ctx context.Context, msg *irc.Message) err
 		batchName = bn
 		b, ok := uc.batches[batchName]
 		if !ok {
+			uc.releaseLabel(label)
 			return fmt.Errorf("unexpected batch reference: batch was not defined: %q", batchName)
 		}
 		msgBatch = &b
@@ -663,9 +706,11 @@ func (uc *upstreamConn) handleMessage(ctx context.Context, msg *irc.Message) err
 		delete(msg.Tags, "batch")
 	}
 
-	downstreamID, downstreamLabel, err := uc.parseLabel(label)
-	if err != nil {
-		return err
+	downstreamID, downstreamLabel, ok := uc.lookupLabel(label)
+	if label != "" && !ok {
+		// Most likely the response arrived after the label expired: handle
+		// the message as if it wasn't labeled
+		uc.logger.Debugf("unknown label %q", label)
 	}
 	if downstreamID != 0 {
 		if batchLabel {
@@ -683,6 +728,10 @@ func (uc *upstreamConn) handleMessage(ctx context.Context, msg *irc.Message) err
 					label: downstreamLabel,
 				})
 			})
+			if msg.Command != "BATCH" {
+				// a single message or ACK: the response is complete
+				defer uc.releaseLabel(label)
+			}
 			defer func() {
 				uc.forEachDownstreamByID(downstreamID, func(dc *downstreamConn) {
 					dc.FlushBatch(ctx)
@@ -1151,13 +1200,23 @@ func (uc *upstreamConn) handleMessage(ctx context.Context, msg *irc.Message) err
 		}
 
 		if strings.HasPrefix(tag, "+") {
+			// If this batch carries its own label, the label is released at
+			// the end of the batch: release it right away if the batch is
+			// invalid
+			releaseOnError := func(err error) error {
+				if !batchLabel {
+					uc.releaseLabel(label)
+				}
+				return err
+			}
+
 			tag = tag[1:]
 			if _, ok := uc.batches[tag]; ok {
-				return fmt.Errorf("unexpected BATCH reference tag: batch was already defined: %q", tag)
+				return releaseOnError(fmt.Errorf("unexpected BATCH reference tag: batch was already defined: %q", tag))
 			}
 			var batchType string
 			if err := parseMessageParams(msg, nil, &batchType); err != nil {
-				return err
+				return releaseOnError(err)
 			}
 			label := label
 			if label == "" && msgBatch != nil {
@@ -1190,12 +1249,18 @@ func (uc *upstreamConn) handleMessage(ctx context.Context, msg *irc.Message) err
 				return fmt.Errorf("unknown BATCH reference tag: %q", tag)
 			}
 			label := uc.batches[tag].Label
+			outer := uc.batches[tag].Outer
 			delete(uc.batches, tag)
+			if outer == nil || outer.Label != label {
+				// end of the batch which introduced the label: the response
+				// is complete
+				defer uc.releaseLabel(label)
+			}
 
 			// BATCH - does not have @label/@batch attached to it, so downstreamID is empty.
 			// extract it back from the batch struct.
-			downstreamID, downstreamLabel, err := uc.parseLabel(label)
-			if downstreamID != 0 && downstreamLabel != "" && err == nil {
+			downstreamID, downstreamLabel, _ := uc.lookupLabel(label)
+			if downstreamID != 0 && downstreamLabel != "" {
 				uc.forEachDownstreamByID(downstreamID, func(dc *downstreamConn) {
 					dc.SendMessage(ctx, &irc.Message{
 						Prefix:  uc.srv.prefix(),
@@ -2265,8 +2330,20 @@ func (uc *upstreamConn) SendMessageLabeled(ctx context.Context, downstreamID uin
 		if msg.Tags == nil {
 			msg.Tags = make(irc.Tags)
 		}
-		msg.Tags["label"] = fmt.Sprintf("sd-%d-%d-%s", downstreamID, uc.nextLabelID, label)
+
+		now := time.Now()
+		uc.expirePendingLabels(now)
+
+		// Use short opaque labels upstream: downstream labels may be up to
+		// maxLabelLen bytes, and servers may ignore longer labels
+		upstreamLabel := "sd-" + strconv.FormatUint(uc.nextLabelID, 36)
 		uc.nextLabelID++
+		uc.pendingLabels[upstreamLabel] = pendingLabel{
+			downstreamID:    downstreamID,
+			downstreamLabel: label,
+			createdAt:       now,
+		}
+		msg.Tags["label"] = upstreamLabel
 	}
 	uc.SendMessage(ctx, msg)
 }
